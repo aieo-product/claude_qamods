@@ -16,6 +16,7 @@ const STRINGS = {
     waitingPending: 'Explaining in the question guide…',
     waitingHint: 'or type ?? + Enter',
     waitingDropped: 'qa-guide: explaining the question in the question guide (?? was not sent to Claude)',
+    notifyMore: ' (+{count} more)',
     chatHeader: 'In-text question',
     commandDescription: "Open the question guide pane (context, options, and AI explanation for Claude's questions)",
     commandOpened: 'Opened the question guide.',
@@ -124,6 +125,7 @@ const STRINGS = {
     waitingPending: '質問ガイドで解説しています…',
     waitingHint: '?? + Enter でも可',
     waitingDropped: 'qa-guide: 質問ガイドに AI 要約を表示しています（?? は Claude に送っていません）',
+    notifyMore: '（ほか{count}件）',
     chatHeader: '文章での質問',
     commandDescription: '質問ガイドペインを開く（Claudeの質問の背景・選択肢・AI解説）',
     commandOpened: '質問ガイドを開きました。',
@@ -584,6 +586,75 @@ export async function openQuestionPane(ui: Pick<EngineInterface['ui'], 'open' | 
   return opened
 }
 
+const NOTIFY_BODY_MAX = 140
+
+/** `$.ui.notify` arrived in Claude Code v2.1.295. */
+const NOTIFY_MIN_VERSION = [2, 1, 295] as const
+
+/**
+ * Whether a Claude Code version has `$.ui.notify`. It compares the numbers of
+ * the release (`2.1.295`, or `2.1.295-dev` for a development build of it), so
+ * `2.1.1000` is newer than `2.1.295`. A version that is not spelled as a
+ * release counts as too old.
+ */
+export function supportsNotify(version: string | undefined): boolean {
+  const parts = /^(\d+)\.(\d+)\.(\d+)/.exec(version ?? '')
+  if (!parts) return false
+  for (let i = 0; i < NOTIFY_MIN_VERSION.length; i++) {
+    const have = Number(parts[i + 1])
+    if (have !== NOTIFY_MIN_VERSION[i]) return have > NOTIFY_MIN_VERSION[i]!
+  }
+  return true
+}
+
+/** The session's one answer to "does this build have notifications?", kept once it is asked. */
+type NotifyCheck = { ready?: Promise<boolean> }
+
+/**
+ * Whether the notify option is on and this build has `$.ui.notify`. The
+ * version is read once, at session start or at the first question, and the
+ * answer is kept for the session, so an older build never reaches
+ * `$.ui.notify` and nothing is retried or logged.
+ */
+async function canNotify($: EngineInterface, enabled: unknown, check: NotifyCheck): Promise<boolean> {
+  if (enabled !== true) return false
+  check.ready ??= (async () => {
+    try {
+      const { version, base } = await $.session.version()
+      return supportsNotify(base ?? version)
+    } catch {
+      // A build too old to report its version has no notifications either.
+      return false
+    }
+  })()
+  return check.ready
+}
+
+/**
+ * Raise a native notification that Claude is waiting on a question (the
+ * `notify` option). It is never awaited: the person's own Notification hooks
+ * run before the channel writes, and a slow one must not hold up the dialog.
+ * Callers check the version first (supportsNotify); the try/catch is only a
+ * safety net for a development build that reports a release it does not match.
+ */
+export function notifyQuestion(
+  ui: Partial<Pick<EngineInterface['ui'], 'notify'>>,
+  lang: Lang,
+  questions: readonly Pick<QaQuestion, 'question'>[],
+) {
+  const first = questions[0]
+  if (!first || typeof ui.notify !== 'function') return
+  const more = questions.length - 1
+  const body = clip(oneLine(first.question) || t(lang, 'title'), NOTIFY_BODY_MAX) +
+    (more > 0 ? t(lang, 'notifyMore', { count: more }) : '')
+  try {
+    // A courtesy only: a refusal or a failed write must never reach the dialog.
+    void Promise.resolve(ui.notify(body, { title: t(lang, 'waitingLabel') })).catch(() => undefined)
+  } catch {
+    // A synchronous throw is ignored for the same reason.
+  }
+}
+
 async function explain(
   $: EngineInterface,
   entryId: string,
@@ -816,6 +887,8 @@ export const register: Register = (on, options) => {
   const runIds = new Map<string, number>()
   const settled = new Map<string, ChatOutcome>()
 
+  const notifyCheck: NotifyCheck = {}
+
   on('prompt.submit', async ($, e, next) => {
     // "??" + Enter explains the plain-text question Claude is waiting on; it never reaches the model.
     if (!isOff(options.plainTextQuestions) && e.text.trim() === '??') {
@@ -865,6 +938,7 @@ export const register: Register = (on, options) => {
   })
 
   on('session.start', async ($, e, next) => {
+    if (options.notify === true) void canNotify($, options.notify, notifyCheck)
     await $.command.register({
       name: 'qa-guide',
       description: t(await resolveLang($, optionText(options.language)), 'commandDescription'),
@@ -950,6 +1024,8 @@ export const register: Register = (on, options) => {
       await explain($, id, mode, compactContexts, runIds)
     }
 
+    if (await canNotify($, options.notify, notifyCheck)) notifyQuestion({ notify: (text, opts) => $.ui.notify(text, opts) }, lang, questions)
+
     let ran: Awaited<ReturnType<typeof next>>
     try {
       ran = await next(e)
@@ -996,6 +1072,9 @@ export const register: Register = (on, options) => {
                 question: found.question, options: found.options, text: tail(e.answer, 2500) }
             : null
         })
+        if (found && await canNotify($, options.notify, notifyCheck)) {
+          notifyQuestion({ notify: (text, opts) => $.ui.notify(text, opts) }, lang, [found])
+        }
         // A turn the person did not start (a notification, a scheduled prompt) moved on without an answer.
         const old = replaced as QaWaiting | null
         if (old?.entryId && old.id !== id) await settleChat($, old.entryId, { status: 'cancelled', answers: {} }, settled)
