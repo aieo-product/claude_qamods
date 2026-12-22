@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- `notify` option (**Notify on questions**, off by default): raises a native notification through Claude Code's `$.ui.notify` when Claude asks a dialog question and when a plain-text question is detected. The title is "Claude is waiting for your decision"; the body is the first question, cut at 140 characters. It needs Claude Code v2.1.295 or later: with the option on, qa-guide reads the version once at session start and keeps notifications off on earlier versions, instead of calling `$.ui.notify` and waiting for an error
+
 ## [0.5.4] - 2026-10-07
 
 ### Added

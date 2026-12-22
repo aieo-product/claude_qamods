@@ -43,6 +43,12 @@
       "title": "Plain-text questions",
       "description": "Detect when Claude ends a turn with a question in plain text and offer an AI explanation above the prompt.",
       "default": true
+    },
+    "notify": {
+      "type": "boolean",
+      "title": "Notify on questions",
+      "description": "Raise a native notification through your own notification setting when Claude asks a question. Off by default; it turns itself off on Claude Code before v2.1.295.",
+      "default": false
     }
   }
 }

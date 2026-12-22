@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine, MockClock } from 'claude-code/testing'
 import type { ConfigRow, ModelCompleteRequest, ModelCompleteResult, ModelForkResult, ModelUsage, On, PaneOpenArgs, PromptOrigin, PromptSubmitInput, RenderPropsOf, SessionMessage, ToolCallResult, TurnCompleteInput, UiScrollArgs } from 'claude-code'
 
-import { buildCompactContext, detectWaiting, openQuestionPane } from './register'
+import { buildCompactContext, detectWaiting, notifyQuestion, openQuestionPane, supportsNotify } from './register'
 import { estimateCost, formatCost, resolvePrice } from './pricing'
 import type { QaEntry, QaWaiting } from '../types'
 
@@ -97,6 +97,8 @@ type Calls = {
   sessionModelLookups: number
   savedCursor?: number
   toast: string[]
+  notify: Array<{ text: string; title?: string }>
+  versionLookups: number
   opened: PaneOpenArgs[]
   registered: string[]
   registeredDescriptions: string[]
@@ -133,6 +135,9 @@ type EngineOptions = {
   envThrows?: string[]
   sessionModel?: string
   modelThrows?: boolean
+  notifyDelay?: number
+  notifyThrows?: boolean
+  cliVersion?: { version: string; base?: string } | 'throws'
 }
 
 const EXPLANATION = {
@@ -191,6 +196,8 @@ function engineBeneath(on: On, answers: Record<string, string> | 'deny', options
     savedEntries: [],
     waitingWrites: 0,
     toast: [],
+    notify: [],
+    versionLookups: 0,
     opened: [],
     registered: [],
     registeredDescriptions: [],
@@ -254,6 +261,18 @@ function engineBeneath(on: On, answers: Record<string, string> | 'deny', options
   on('ui.toast', (_$, e) => {
     calls.toast.push(e.text)
     return { value: undefined }
+  })
+  on('session.version', () => {
+    calls.versionLookups += 1
+    if (options.cliVersion === 'throws') throw new Error('Demo version is unavailable.')
+    return { value: options.cliVersion ?? { version: '2.1.295', base: '2.1.295' } }
+  })
+  on('ui.notify', async (_$, e) => {
+    calls.notify.push({ text: e.text, title: e.title })
+    calls.order.push('notify')
+    if (options.notifyDelay) await calls.clock.sleep(options.notifyDelay)
+    if (options.notifyThrows) throw new Error('Demo notification channel failed.')
+    return { value: { isSent: true, channel: 'ghostty' } }
   })
   on('command.register', (_$, e) => {
     calls.registered.push(e.name)
@@ -4150,3 +4169,203 @@ for (const lang of ['en', 'ja'] as const) {
     })
   }
 }
+
+const NOTIFY_TITLE = { en: 'Claude is waiting for your decision', ja: 'Claude があなたの判断を待っています' }
+
+test('no notification is raised while the notify option is off', { options: { language: 'en' } }, async ($, on) => {
+  const calls = engineBeneath(on, {})
+  await ask($)
+  await finishTurn($, 'Which approach do you prefer?')
+  await calls.clock.settle()
+  expect(calls.notify).toEqual([])
+})
+
+test('a dialog question raises one notification, before the dialog runs', { options: { notify: true, language: 'en' } }, async ($, on) => {
+  const calls = engineBeneath(on, {})
+  await ask($)
+  await calls.clock.settle()
+  expect(calls.notify).toEqual([{ text: 'Which database should the demo app use?', title: NOTIFY_TITLE.en }])
+  expect(calls.order.indexOf('notify')).toBeGreaterThanOrEqual(0)
+  expect(calls.order.indexOf('notify')).toBeLessThan(calls.order.indexOf('tool'))
+})
+
+test('a Japanese dialog question is notified in Japanese', { options: { notify: true, language: 'auto' } }, async ($, on) => {
+  const calls = engineBeneath(on, {})
+  await ask($, [{ question: 'どのデータベースを使いますか？', header: 'DB', multiSelect: false, options: [{ label: 'SQLite', description: '' }, { label: 'PostgreSQL', description: '' }] }])
+  await calls.clock.settle()
+  expect(calls.notify).toEqual([{ text: 'どのデータベースを使いますか？', title: NOTIFY_TITLE.ja }])
+})
+
+for (const [lang, more] of [['en', ' (+2 more)'], ['ja', '（ほか2件）']] as const) {
+  test(`several dialog questions raise one ${lang} notification with a clipped first question`, { options: { notify: true, language: lang } }, async ($, on) => {
+    const calls = engineBeneath(on, {})
+    await ask($, COMPACT_QUESTIONS)
+    await calls.clock.settle()
+    expect(calls.notify).toHaveLength(1)
+    const { text, title } = calls.notify[0]!
+    expect(title).toBe(NOTIFY_TITLE[lang])
+    expect(text.startsWith('Question 1: Explain the preferred approach')).toBe(true)
+    expect(text.endsWith(`…${more}`)).toBe(true)
+    expect([...text.slice(0, -more.length)]).toHaveLength(141)
+  })
+}
+
+test('a slow notification channel does not hold up the dialog', { options: { notify: true, language: 'en' } }, async ($, on) => {
+  const calls = engineBeneath(on, { 'Which database should the demo app use?': 'SQLite' }, { notifyDelay: 60_000 })
+  const ran = await ask($)
+  expect(ran.deny).toBeUndefined()
+  expect(calls.notify).toHaveLength(1)
+  expect(calls.savedEntries[0]).toMatchObject({ status: 'answered', answers: { 'Which database should the demo app use?': 'SQLite' } })
+  await calls.clock.settle()
+})
+
+test('a failing notification channel never reaches the dialog or the recorded answer', { options: { notify: true, language: 'en' } }, async ($, on) => {
+  const calls = engineBeneath(on, { 'Which database should the demo app use?': 'SQLite' }, { notifyThrows: true })
+  const ran = await ask($)
+  await calls.clock.settle()
+  expect(ran.deny).toBeUndefined()
+  expect(calls.notify).toHaveLength(1)
+  expect(calls.savedEntries[0]).toMatchObject({ status: 'answered', answers: { 'Which database should the demo app use?': 'SQLite' } })
+})
+
+test('a detected plain-text question raises one notification per question', { options: { notify: true, plainTextQuestions: true, language: 'en' } }, async ($, on) => {
+  const calls = engineBeneath(on, {})
+  await finishTurn($, 'Which approach do you prefer?')
+  expect(calls.notify).toEqual([{ text: 'Which approach do you prefer?', title: NOTIFY_TITLE.en }])
+  await finishTurn($, 'The demo is ready.', { turnId: 'demo-done' })
+  expect(calls.notify).toHaveLength(1)
+  await finishTurn($, 'Should I proceed?', { turnId: 'demo-next' })
+  expect(calls.notify.map(x => x.text)).toEqual(['Which approach do you prefer?', 'Should I proceed?'])
+})
+
+test('a plain-text question is notified in Japanese when it is written in Japanese', { options: { notify: true, plainTextQuestions: true, language: 'auto' } }, async ($, on) => {
+  const calls = engineBeneath(on, {})
+  await finishTurn($, 'どちらの方法にしますか？')
+  expect(calls.notify).toEqual([{ text: 'どちらの方法にしますか？', title: NOTIFY_TITLE.ja }])
+})
+
+for (const [name, options] of [
+  ['notify off', { notify: false, plainTextQuestions: true }],
+  ['plain-text detection off', { notify: true, plainTextQuestions: false }],
+] as const) {
+  test(`a plain-text question raises no notification with ${name}`, { options }, async ($, on) => {
+    const calls = engineBeneath(on, {})
+    await finishTurn($, 'Should I proceed?')
+    expect(calls.notify).toEqual([])
+  })
+}
+
+for (const { name, fields } of [
+  { name: 'subagent', fields: { agentId: 'demo-agent' } },
+  { name: 'aborted', fields: { reason: 'aborted', isAborted: true } },
+  { name: 'error', fields: { reason: 'error' } },
+] as const) {
+  test(`a ${name} turn raises no notification`, { options: { notify: true, plainTextQuestions: true } }, async ($, on) => {
+    const calls = engineBeneath(on, {})
+    await finishTurn($, 'Should I proceed?', fields)
+    expect(calls.notify).toEqual([])
+  })
+}
+
+test('a turn that asks nothing raises no notification', { options: { notify: true, plainTextQuestions: true } }, async ($, on) => {
+  const calls = engineBeneath(on, {})
+  await finishTurn($, 'The demo is ready. Let me know if you need anything else.')
+  expect(calls.notify).toEqual([])
+})
+
+for (const [version, expected] of [
+  ['2.1.295', true], ['2.1.296', true], ['2.1.1000', true], ['2.2.0', true], ['3.0.0', true], ['10.0.0', true],
+  ['2.1.295-dev', true], ['2.1.295-dev.20260920.t101500.sha1a2b3c4', true],
+  ['2.1.294', false], ['2.1.287', false], ['2.0.999', false], ['1.99.999', false], ['2.1.29', false],
+  ['2.1.294-dev', false], ['nightly', false], ['v2.1.295', false], ['', false], [undefined, false],
+] as const) {
+  test(`supportsNotify(${JSON.stringify(version)}) is ${expected}`, () => {
+    expect(supportsNotify(version)).toBe(expected)
+  })
+}
+
+const NOTIFY_ON = { notify: true, plainTextQuestions: true, language: 'en' } as const
+const SQLITE = { 'Which database should the demo app use?': 'SQLite' }
+
+for (const [name, cliVersion] of [
+  ['an older build', { version: '2.1.294', base: '2.1.294' }],
+  ['the first build with mods', { version: '2.1.287', base: '2.1.287' }],
+  ['a version that cannot be read', 'throws'],
+] as const) {
+  test(`notify stays off on ${name}, whatever the option says`, { options: NOTIFY_ON }, async ($, on) => {
+    const calls = engineBeneath(on, SQLITE, { cliVersion })
+    await $.session.start({ cwd: '.', surface: 'terminal', isInteractive: true })
+    await ask($)
+    await finishTurn($, 'Should I proceed?')
+    await calls.clock.settle()
+    expect(calls.notify).toEqual([])
+    expect(calls.order).not.toContain('notify')
+    expect(calls.versionLookups).toBe(1)
+    expect(calls.savedEntries[0]).toMatchObject({ status: 'answered', answers: SQLITE })
+    expect(calls.savedWaiting).toMatchObject({ question: 'Should I proceed?' })
+  })
+}
+
+test('a development build of the release has notifications', { options: NOTIFY_ON }, async ($, on) => {
+  const calls = engineBeneath(on, SQLITE, { cliVersion: { version: '2.1.295-dev.20260920.t101500.sha1a2b3c4', base: '2.1.295-dev' } })
+  await ask($)
+  await calls.clock.settle()
+  expect(calls.notify).toHaveLength(1)
+})
+
+test('the version is read once at session start and reused for every question', { options: NOTIFY_ON }, async ($, on) => {
+  const calls = engineBeneath(on, SQLITE)
+  await $.session.start({ cwd: '.', surface: 'terminal', isInteractive: true })
+  expect(calls.versionLookups).toBe(1)
+  await ask($, QUESTIONS, 'toolu_1')
+  await ask($, QUESTIONS, 'toolu_2')
+  await finishTurn($, 'Should I proceed?')
+  await calls.clock.settle()
+  expect(calls.versionLookups).toBe(1)
+  expect(calls.notify).toHaveLength(3)
+})
+
+test('without a session start the version is read once, at the first question', { options: NOTIFY_ON }, async ($, on) => {
+  const calls = engineBeneath(on, SQLITE)
+  expect(calls.versionLookups).toBe(0)
+  await ask($, QUESTIONS, 'toolu_1')
+  await ask($, QUESTIONS, 'toolu_2')
+  await calls.clock.settle()
+  expect(calls.versionLookups).toBe(1)
+  expect(calls.notify).toHaveLength(2)
+})
+
+test('the version is never read while notify is off', { options: { notify: false, plainTextQuestions: true, language: 'en' } }, async ($, on) => {
+  const calls = engineBeneath(on, SQLITE)
+  await $.session.start({ cwd: '.', surface: 'terminal', isInteractive: true })
+  await ask($)
+  await finishTurn($, 'Should I proceed?')
+  await calls.clock.settle()
+  expect(calls.versionLookups).toBe(0)
+  expect(calls.notify).toEqual([])
+})
+
+test('notifyQuestion skips quietly on a build without ui.notify', () => {
+  expect(() => notifyQuestion({}, 'en', [{ question: 'Proceed?' }])).not.toThrow()
+})
+
+test('notifyQuestion raises nothing without a question', () => {
+  const seen: string[] = []
+  notifyQuestion({ notify: async text => { seen.push(text); return { isSent: false, reason: 'disabled' } } }, 'en', [])
+  expect(seen).toEqual([])
+})
+
+test('notifyQuestion ignores a notify that throws or rejects', async () => {
+  const seen: string[] = []
+  notifyQuestion({ notify: () => { seen.push('sync'); throw new Error('Demo failure.') } }, 'en', [{ question: 'Proceed?' }])
+  notifyQuestion({ notify: async () => { seen.push('async'); throw new Error('Demo failure.') } }, 'en', [{ question: 'Proceed?' }])
+  // Let the rejected promise reach its handler; an unhandled rejection would fail the run.
+  for (let i = 0; i < 3; i++) await Promise.resolve()
+  expect(seen).toEqual(['sync', 'async'])
+})
+
+test('notifyQuestion falls back to the guide title for an empty question', () => {
+  const seen: Array<[string, string | undefined]> = []
+  notifyQuestion({ notify: async (text, options) => { seen.push([text, options?.title]); return { isSent: true, channel: 'kitty' } } }, 'ja', [{ question: ' \n ' }])
+  expect(seen).toEqual([['質問ガイド', NOTIFY_TITLE.ja]])
+})

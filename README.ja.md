@@ -20,6 +20,7 @@ Claude の質問を読みやすく、答えやすくする Claude Code の mod �
 - [インストール](#インストール)
 - [使い方](#使い方)
 - [文章での質問](#文章での質問)
+- [通知](#通知)
 - [仕組み](#仕組み)
 - [プライバシーとコスト](#プライバシーとコスト)
 - [困ったとき](#困ったとき)
@@ -60,9 +61,14 @@ Claude の質問ダイアログに表示されるのは、質問文と短い選�
 
 - Claude が返答の末尾に文章で書いた質問を検出し、プロンプトの上から解説を依頼できます。検出にトークンは使わず、解説を依頼したときだけ生成します。詳しくは[文章での質問](#文章での質問)を見てください。
 
+**通知**
+
+- Claude が質問したときにネイティブ通知を出せます。ターミナルから離れていても気づけます。標準では OFF です。詳しくは[通知](#通知)を見てください。
+
 ## 動作要件
 
 - ターミナルでは **Claude Code v2.1.287 以降**、Claude Desktop アプリの Code タブでは **v2.1.286 以降**。qa-guide は mod で、これらのバージョンでは mod が標準で有効です。
+- 通知（任意）は **Claude Code v2.1.295 以降**が必要です。それより前のバージョンでは qa-guide が自動で OFF にします。詳しくは[通知](#通知)を見てください。
 - ターミナル（フルスクリーンモード推奨）。幅が **144 列以上**あるとペインが自動で開きます。それより狭い場合も、`/qa-guide` で開けます。
 - ペインの表示と AI 解説は**日本語と英語**に対応しています。標準では自動で選びます。詳しくは[使い方](#使い方)を見てください。
 
@@ -77,7 +83,7 @@ Claude Code の中で次の 2 つを実行します。
 
 ![要点のみで作った解説と「全文脈で解説」ボタン](docs/images/compact-context.png)
 
-インストール時に未設定の `userConfig` オプションがあると表示されることがありますが、対応は不要です。既定値は `language` が `auto`、`context` が `compact`、`priceEstimate` と `plainTextQuestions` が ON です。`language` と `context` は文字で入力し、`priceEstimate` と `plainTextQuestions` は ON/OFF の切り替えです。変更する場合は、`/plugin configure qa-guide@claude-qamods` か `/config` で設定してください。
+インストール時に未設定の `userConfig` オプションがあると表示されることがありますが、対応は不要です。既定値は `language` が `auto`、`context` が `compact`、`priceEstimate` と `plainTextQuestions` が ON、`notify` が OFF です。`language` と `context` は文字で入力し、`priceEstimate`・`plainTextQuestions`・`notify` は ON/OFF の切り替えです。変更する場合は、`/plugin configure qa-guide@claude-qamods` か `/config` で設定してください。
 
 更新は `/plugin marketplace update claude-qamods` のあとに `/plugin update qa-guide@claude-qamods`、アンインストールは `/plugin uninstall qa-guide@claude-qamods` です。
 
@@ -126,6 +132,18 @@ Claude が返答の末尾に、ダイアログではなく文章で質問を書�
 
 解説を依頼するまでは、検出と帯の表示に使うトークンは **0** です。依頼すると、ダイアログの要点のみの解説と同じく、要点をまとめた Haiku のリクエストを 1 回送ります（実測で 1 回あたり約 $0.001〜0.004、API 料金換算）。`context` が `full` でも最初は要点のみで生成し、あとから**全文脈で解説**で会話全体を使って生成し直せます。判定はヒューリスティックなので、質問を見逃したり、質問ではない行を誤検出したりすることがあります。
 
+## 通知
+
+`/config` か `/plugin configure qa-guide@claude-qamods` で `notify` オプション（**Notify on questions**）を ON にすると、Claude が質問の回答を待っているときにネイティブ通知を出します。標準では OFF で、Claude Code v2.1.295 以降が必要です。
+
+- **古いバージョンでは。** `notify` が ON のとき、qa-guide はセッション開始時に Claude Code のバージョンを 1 回だけ調べます。v2.1.295 より前や、バージョンを取得できない場合は、設定にかかわらずそのセッションの間ずっと通知を OFF にします。呼び出してエラーを待つ方式ではないので、再試行もエラーの発生もありません。
+- **いつ出るか。** `AskUserQuestion` のダイアログが開くときに 1 回、ターンの最後に qa-guide が文章での質問を検出したときに 1 回（`plainTextQuestions` が OFF の間は出しません）。
+- **何と出るか。** タイトルは「Claude があなたの判断を待っています」（英語の質問なら英語）、本文は最初の質問を 140 文字で切ったものです。ダイアログが複数の質問をするときは「（ほか N 件）」が付きます。
+- **どこへ送られるか。** Claude Code の `$.ui.notify` を通じて、`preferredNotifChannel` 設定で選んだチャネルに出ます。チャネルが書き出す前に、Claude Code はあなた自身の `Notification` フックがあれば、そこにも同じ文字列を渡します。qa-guide がそれ以外へ送ることはなく、独自の通信もプロセスの起動もしません。Claude Code で通知を OFF にしている場合や、ターミナルに通知用のチャネルがない場合は、何も表示されません。
+- **コスト。** なし。モデルは呼ばず、トークンも使いません。通知は待たずに出すので、遅い通知フックがダイアログを待たせることはありません。
+
+Claude Code 自身の通知とは別のもので、そちらは今までどおり動きます。
+
 ## 仕組み
 
 qa-guide は 1 つの hooks module（`plugins/qa-guide/hooks/register.tsx`）でできています。
@@ -133,11 +151,11 @@ qa-guide は 1 つの hooks module（`plugins/qa-guide/hooks/register.tsx`）で
 | フック | 役割 |
 | --- | --- |
 | `prompt.submit` | あなたが入力した直近 5 件のプロンプトを記録する（origin が `composer`・`bridge`・`sdk` のもの）。保留中の文章での質問への `??` と回答も処理する |
-| `tool.call`（`AskUserQuestion`） | 文脈を集めてペインを開き、AI 解説の生成を回答を待たせない形で始め、ダイアログの回答を待って保存する |
-| `turn.complete` | `plainTextQuestions` が OFF でなければ、モデルを呼ばずに Claude の返答末尾の文章での質問を検出する |
+| `tool.call`（`AskUserQuestion`） | 文脈を集めてペインを開き、AI 解説の生成を回答を待たせない形で始め、ダイアログの回答を待って保存する。`notify` が ON なら、ダイアログが開くときに通知を 1 回出す |
+| `turn.complete` | `plainTextQuestions` が OFF でなければ、モデルを呼ばずに Claude の返答末尾の文章での質問を検出する。`notify` が ON なら、検出したときに通知を 1 回出す |
 | `ui.render`（`AbovePrompt`） | 文章での質問が有効で、回答待ちの質問があるときに帯を表示する |
 | `ui.render`（`Pane`） | 質問中はコンパクト表示、回答後は全文表示を描く |
-| `session.start` / `command.run` | `/qa-guide` を登録して処理する |
+| `session.start` / `command.run` | `/qa-guide` を登録して処理する。`notify` が ON なら、`session.start` で Claude Code のバージョンを 1 回調べ、通知が使えるかを判断する |
 
 標準の AI 解説は `$.model.complete` で `model: 'haiku'` を使い、出力を最大 1,500 トークンに制限します。要点のみのプロンプトには、qa-guide の指示文・あなたの最近の指示 3 件（各 600 文字まで）・直前の Claude の説明（末尾 2,500 文字まで）・最後の実ユーザープロンプト以降のツール操作の概要（直近 12 件、各ツール名と入力の最初の文字列フィールドを合わせて 120 文字まで）・質問を含めます。会話全体の長さに関係なく、プロンプト全体を 12,000 文字以内に収めます。
 
@@ -146,6 +164,7 @@ qa-guide は 1 つの hooks module（`plugins/qa-guide/hooks/register.tsx`）で
 ## プライバシーとコスト
 
 - **Claude Code 経由で送ります。** qa-guide が独自に通信することはありません。AI 解説は、セッションがすでに使っているアカウントで送ります。標準では上記の長さ制限付きの要点プロンプトだけを Haiku に送ります。**全文脈で解説**や、ダイアログの質問での `context: full` では、会話全体をセッションのモデルに fork で送り、まだ fork できる会話がなければ短い Haiku の completion に切り替えます。
+- **通知は任意です。** `notify` を ON にすると、セッションごとに Claude Code のバージョン番号を 1 回読み、最初の質問文（140 文字まで）が Claude Code の通知チャネルと、あなた自身の `Notification` フック（あれば）に渡ります。それ以外へは送りません。
 - **ディスクには何も書きません。** プロンプト・質問・回答はセッションのメモリ（`$.state`）にだけ置き、セッションが終わると消えます。
 - **コスト。** AI 解説が ON の場合、ダイアログの質問 1 件ごとにモデル呼び出しが 1 回増えます。文章での質問では、解説を依頼したときだけ要点をまとめた Haiku の呼び出しが 1 回増えます。**全文脈で解説**を使うたびに、さらに 1 回増えます。ダイアログの自動の AI 解説は `a` で OFF にできます。ペインや質問の帯を表示するだけではモデルを呼びません。
 

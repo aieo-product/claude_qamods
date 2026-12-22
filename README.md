@@ -20,6 +20,7 @@ The first mod, **qa-guide**, opens a side pane whenever Claude asks you somethin
 - [Install](#install)
 - [Usage](#usage)
 - [Plain-text questions](#plain-text-questions)
+- [Notifications](#notifications)
 - [How it works](#how-it-works)
 - [Privacy and cost](#privacy-and-cost)
 - [Troubleshooting](#troubleshooting)
@@ -60,9 +61,14 @@ Claude's question dialog shows a question and a few short options. After a long 
 
 - Detect questions Claude writes at the end of a reply and offer an explanation above the prompt. Detection costs no tokens; an explanation runs only when you request it. See [Plain-text questions](#plain-text-questions).
 
+**Notifications**
+
+- Optionally raise a native notification when Claude asks a question, so you can step away from the terminal. Off by default. See [Notifications](#notifications).
+
 ## Requirements
 
 - **Claude Code v2.1.287 or later** in the terminal, or the Code tab of the Claude Desktop app **v2.1.286 or later**. qa-guide is a mod, and mods are on by default in these versions.
+- Notifications (optional) need **Claude Code v2.1.295 or later**. On earlier versions qa-guide keeps them off by itself; see [Notifications](#notifications).
 - A terminal, preferably in fullscreen mode. The pane opens on its own when the terminal is at least **144 columns** wide. `/qa-guide` opens it at any width.
 - The pane labels and AI explanations support **English and Japanese**. Language selection is automatic by default; see [Usage](#usage).
 
@@ -75,7 +81,7 @@ Run these commands inside Claude Code:
 /plugin install qa-guide@claude-qamods
 ```
 
-The installer may report unset `userConfig` options. You can ignore this: `language` defaults to `auto`, `context` to `compact`, `priceEstimate` and `plainTextQuestions` to on. `language` and `context` are typed in; `priceEstimate` and `plainTextQuestions` are on/off toggles. To change an option, run `/plugin configure qa-guide@claude-qamods` or use `/config`.
+The installer may report unset `userConfig` options. You can ignore this: `language` defaults to `auto`, `context` to `compact`, `priceEstimate` and `plainTextQuestions` to on, and `notify` to off. `language` and `context` are typed in; `priceEstimate`, `plainTextQuestions` and `notify` are on/off toggles. To change an option, run `/plugin configure qa-guide@claude-qamods` or use `/config`.
 
 To update, run `/plugin marketplace update claude-qamods` and then `/plugin update qa-guide@claude-qamods`. To remove it, run `/plugin uninstall qa-guide@claude-qamods`.
 
@@ -126,6 +132,18 @@ The explanation appears in the question guide pane as an **In-text question** en
 
 Detection and the band cost **0 tokens** until you request an explanation. That request uses one compact Haiku call (measured at about $0.001–0.004 at API prices), just like compact explanations for dialog questions, even when `context` is set to `full`. You can choose **Full context** afterwards to regenerate it using the whole session. Detection is a heuristic: it may miss a question or mistake another line for one.
 
+## Notifications
+
+Turn on the `notify` option (**Notify on questions**) in `/config` or with `/plugin configure qa-guide@claude-qamods` to get a native notification when Claude is waiting on a question. It is off by default and needs Claude Code v2.1.295 or later.
+
+- **Older versions.** With `notify` on, qa-guide reads the Claude Code version once, when the session starts. On a version before v2.1.295, or one that cannot report its version, it keeps notifications off for that whole session, whatever the setting says. It does not try the call and wait for an error, so nothing is retried and no error is raised.
+- **When.** Once for each `AskUserQuestion` dialog, as the dialog opens, and once for each plain-text question that qa-guide detects at the end of a turn (unless `plainTextQuestions` is off).
+- **What it says.** The title is "Claude is waiting for your decision" (in Japanese for a Japanese question). The body is the first question, cut at 140 characters, with "(+N more)" when a dialog asks several.
+- **Where it goes.** Through Claude Code's own `$.ui.notify`, on the channel you chose in the `preferredNotifChannel` setting. Before the channel writes it, Claude Code also passes the text to your own `Notification` hooks, if you have any. qa-guide sends it nowhere else, makes no network requests and starts no processes. If you turned notifications off in Claude Code, or your terminal has no channel for them, nothing is shown.
+- **Cost.** None: no model call and no tokens. The notification is raised without waiting for it, so a slow notification hook never holds the dialog back.
+
+This is separate from Claude Code's own notifications, which keep working as before.
+
 ## How it works
 
 qa-guide is a single hooks module, `plugins/qa-guide/hooks/register.tsx`:
@@ -133,11 +151,11 @@ qa-guide is a single hooks module, `plugins/qa-guide/hooks/register.tsx`:
 | Hook | What it does |
 | --- | --- |
 | `prompt.submit` | Records the last 5 prompts you typed (origins `composer`, `bridge`, `sdk`), handles `??` for pending plain-text questions, and records their answers |
-| `tool.call` (`AskUserQuestion`) | Collects context, opens the pane, starts the AI explanation without blocking, then waits for the dialog and stores the answer |
-| `turn.complete` | Unless `plainTextQuestions` is off, checks the end of Claude's reply for a plain-text question without calling a model |
+| `tool.call` (`AskUserQuestion`) | Collects context, opens the pane, starts the AI explanation without blocking, then waits for the dialog and stores the answer. With `notify` on, it raises one notification as the dialog opens |
+| `turn.complete` | Unless `plainTextQuestions` is off, checks the end of Claude's reply for a plain-text question without calling a model. With `notify` on, it raises one notification when it finds one |
 | `ui.render` (`AbovePrompt`) | Shows the question band while a plain-text question is waiting for an answer |
 | `ui.render` (`Pane`) | Draws the compact view while the question is open and the full view afterwards |
-| `session.start` / `command.run` | Registers and handles `/qa-guide` |
+| `session.start` / `command.run` | Registers and handles `/qa-guide`. With `notify` on, `session.start` also reads Claude Code's version once, to decide whether notifications are available |
 
 By default, the AI explanation uses `$.model.complete` with `model: 'haiku'` and an output limit of 1,500 tokens. Its compact prompt contains qa-guide's instructions, your last 3 prompts (up to 600 characters each), the tail of Claude's lead-up text (up to 2,500 characters), a summary of tool activity since your last real prompt (the last 12 tool uses, each tool name and first string input clipped to 120 characters), and the questions. The entire prompt is capped at 12,000 characters, regardless of transcript size.
 
@@ -146,6 +164,7 @@ With `context: full` for dialog questions or **Full context** for either kind of
 ## Privacy and cost
 
 - **Requests go through Claude Code.** qa-guide sends no network requests of its own. AI explanations use the account the session already uses. The default sends Haiku only the bounded compact prompt described above. Choosing **Full context** or setting `context: full` for dialog questions sends the whole session transcript to the session's model through a fork; if no transcript exists yet, it falls back to a short Haiku completion.
+- **Notifications are opt-in.** With `notify` on, qa-guide reads Claude Code's version number once per session, and the first question's text (up to 140 characters) goes to Claude Code's notification channel and to your own `Notification` hooks, if any. It goes nowhere else.
 - **Nothing is written to disk.** Prompts, questions and answers are kept in session memory (`$.state`) and are gone when the session ends.
 - **Cost.** Each dialog question with AI explanations on adds one model call. Plain-text questions add one compact Haiku call only when you request an explanation. Each **Full context** request adds another call. Press `a` to turn automatic dialog explanations off; rendering the pane or question band alone never calls a model.
 
